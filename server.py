@@ -269,6 +269,24 @@ def daily_reminder_text(day, rows):
          f'{d.year}년 {d.month}월 {d.day}일 ({weekday}) · 확정 {len(rows)}건\n'
          f'{times}\n상세 일정은 관리자 페이지에서 확인해 주세요.')
 
+def record_daily_operations_snapshot(now):
+ # Independent operational history: never read or write client records.
+ day=now.date().isoformat()
+ try:
+  with db() as c:
+   # Lazy additive migration: the site can start without this table.
+   c.execute("""CREATE TABLE IF NOT EXISTS daily_operations_snapshot (
+    day TEXT PRIMARY KEY, checked_at TEXT NOT NULL,
+    active_program_count INTEGER NOT NULL CHECK(active_program_count >= 0))""")
+   count=c.execute('SELECT COUNT(*) AS count FROM counseling_programs WHERE active=1 AND archived=0').fetchone()['count']
+   recorded=c.execute('INSERT INTO daily_operations_snapshot(day,checked_at,active_program_count) VALUES(?,?,?) ON CONFLICT(day) DO NOTHING',
+    (day,now.isoformat(timespec='seconds'),count)).rowcount==1
+   row=c.execute('SELECT day,checked_at,active_program_count FROM daily_operations_snapshot WHERE day=?',(day,)).fetchone()
+  return dict(status='recorded' if recorded else 'already_recorded',**dict(row))
+ except Exception as exc:  # Optional monitoring must not interrupt the reminder.
+  app.logger.warning('일일 운영 점검 기록 실패 (%s)',type(exc).__name__)
+  return dict(status='unavailable')
+
 @app.post('/api/internal/daily-reminder')
 def daily_reminder():
  # Must be called by a trusted external scheduler. Never put the secret in the URL.
@@ -276,12 +294,15 @@ def daily_reminder():
  provided=request.headers.get('X-Shimpyo-Reminder-Secret','')
  if len(secret)<32 or not secrets.compare_digest(provided,secret):abort(403)
  now=datetime.now(KST)
+ # The authenticated scheduler can record an operational snapshot at any hour.
+ # A failed snapshot must not change the notification decision.
+ ops_snapshot=record_daily_operations_snapshot(now)
  # GitHub Actions can start late. Match the workflow's full morning window.
- if now.hour!=9:return jsonify(error='09:00~09:59 KST에만 실행할 수 있습니다.'),409
+ if now.hour!=9:return jsonify(error='09:00~09:59 KST에만 실행할 수 있습니다.',operations_snapshot=ops_snapshot),409
  day=now.date().isoformat()
  with db() as c:
   rows=c.execute("SELECT DISTINCT slot FROM reservations WHERE day=? AND status='approved' ORDER BY slot",(day,)).fetchall()
- if not rows:return jsonify(ok=True,status='no_bookings',count=0)
+ if not rows:return jsonify(ok=True,status='no_bookings',count=0,operations_snapshot=ops_snapshot)
  # Claim a day before sending, preventing parallel schedulers from double sending.
  with db() as c:
   if not DATABASE_URL:c.execute('BEGIN IMMEDIATE')
@@ -293,8 +314,8 @@ def daily_reminder():
   with db() as c:
    delivery=c.execute("SELECT state FROM daily_reminder_delivery WHERE day=?",(day,)).fetchone()
   if not delivery or delivery['state']!='sent':
-   return jsonify(error='이전 발송 결과를 확인해야 합니다.'),409
-  return jsonify(ok=True,status='already_processed')
+   return jsonify(error='이전 발송 결과를 확인해야 합니다.',operations_snapshot=ops_snapshot),409
+  return jsonify(ok=True,status='already_processed',operations_snapshot=ops_snapshot)
  try:
   token=kakao_token()
   if not token:raise RuntimeError('카카오 계정 연결 또는 토큰을 확인하세요')
@@ -306,9 +327,9 @@ def daily_reminder():
   # Preserve the claim on ambiguous network failures: prevents inadvertent duplicate PII messages.
   app.logger.error('일일 상담 알림 발송 실패: %s',type(exc).__name__)
   with db() as c:c.execute("UPDATE daily_reminder_delivery SET state='failed',updated_at=? WHERE day=?",(local_now(),day))
-  return jsonify(error='발송에 실패했습니다. 관리자 확인이 필요합니다.'),502
+  return jsonify(error='발송에 실패했습니다. 관리자 확인이 필요합니다.',operations_snapshot=ops_snapshot),502
  with db() as c:c.execute("UPDATE daily_reminder_delivery SET state='sent',updated_at=? WHERE day=?",(local_now(),day))
- return jsonify(ok=True,status='sent',count=len(rows))
+ return jsonify(ok=True,status='sent',count=len(rows),operations_snapshot=ops_snapshot)
 
 # In-memory rate limits apply per process; add proxy/WAF limits in production.
 _recent={}
